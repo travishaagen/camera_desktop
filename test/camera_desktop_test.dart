@@ -442,9 +442,196 @@ void main() {
           if (call.method == 'initialize') call.arguments as Map,
       ];
       expect(initializeArgs, [
-        {'cameraId': cameraId, 'imageFormatGroup': 'unknown'},
-        {'cameraId': cameraId, 'imageFormatGroup': 'yuv420'},
+        {
+          'cameraId': cameraId,
+          'imageFormatGroup': 'unknown',
+          'yuvFullRange': false,
+          'lumaOnly': false,
+        },
+        {
+          'cameraId': cameraId,
+          'imageFormatGroup': 'yuv420',
+          'yuvFullRange': false,
+          'lumaOnly': false,
+        },
       ]);
+    });
+
+    test('initializeCamera sends the yuv420 options and keeps the reported '
+        'capture format', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            log.add(call);
+            return switch (call.method) {
+              'create' => {'cameraId': 1, 'textureId': 42},
+              'initialize' => {
+                'previewWidth': 1280.0,
+                'previewHeight': 720.0,
+                'captureFormat': {
+                  'width': 1920,
+                  'height': 1080,
+                  'mediaSubType': '420v',
+                  'frameRateRanges': [
+                    {'min': 60.0, 'max': 60.0},
+                    {'min': 30.0, 'max': 30.0},
+                  ],
+                  'frameRate': 60.0,
+                  'minFrameRate': 60.0,
+                  'outputWidth': 1280,
+                  'outputHeight': 720,
+                  'outputPixelFormat': '420f',
+                  'lumaOnly': true,
+                },
+              },
+              _ => null,
+            };
+          });
+      const description = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final cameraId = await plugin.createCameraWithSettings(
+        description,
+        const MediaSettings(resolutionPreset: ResolutionPreset.high, fps: 60),
+      );
+      expect(plugin.captureFormat(cameraId), isNull);
+
+      plugin
+        ..yuv420FullRange = true
+        ..yuv420LumaOnly = true;
+      await plugin.initializeCamera(
+        cameraId,
+        imageFormatGroup: ImageFormatGroup.yuv420,
+      );
+
+      final create = log.firstWhere((c) => c.method == 'create');
+      expect((create.arguments as Map)['fps'], 60);
+      final initialize = log.lastWhere((c) => c.method == 'initialize');
+      expect(initialize.arguments, {
+        'cameraId': cameraId,
+        'imageFormatGroup': 'yuv420',
+        'yuvFullRange': true,
+        'lumaOnly': true,
+      });
+      final format = plugin.captureFormat(cameraId)!;
+      expect(format.format.mediaSubType, '420v');
+      expect((format.format.width, format.format.height), (1920, 1080));
+      expect(format.format.maxFrameRate, 60);
+      expect(format.format.supportsFrameRate(30), isTrue);
+      expect(format.format.supportsFrameRate(50), isFalse);
+      expect((format.frameRate, format.minFrameRate), (60, 60));
+      expect((format.outputWidth, format.outputHeight), (1280, 720));
+      expect(format.outputPixelFormat, '420f');
+      expect(format.lumaOnly, isTrue);
+      expect(
+        '$format',
+        'captures 420v 1920x1080 at 60 fps, delivers 420f 1280x720 (luma only)',
+      );
+
+      await plugin.dispose(cameraId);
+      expect(plugin.captureFormat(cameraId), isNull);
+    });
+
+    test('availableFormats lists the camera\'s formats', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            log.add(call);
+            return [
+              {
+                'width': 1280,
+                'height': 720,
+                'mediaSubType': '420v',
+                'frameRateRanges': [
+                  {'min': 15.0, 'max': 30.0},
+                ],
+              },
+            ];
+          });
+      const camera = CameraDescription(
+        name: 'Test Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final formats = await plugin.availableFormats(camera);
+      expect(log.single.method, 'availableFormats');
+      expect(log.single.arguments, {'cameraName': 'Test Camera (abc)'});
+      expect(formats.single.toString(), '420v 1280x720 fps 15-30');
+      expect(formats.single.supportsFrameRate(24), isTrue);
+    });
+
+    test('availableFormats is empty where the platform lacks it', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+            throw MissingPluginException();
+          });
+      const camera = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      expect(await plugin.availableFormats(camera), isEmpty);
+    });
+
+    test('a format request is sent when its camera is initialized', () async {
+      const camera = CameraDescription(
+        name: 'Test Camera (abc)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      const other = CameraDescription(
+        name: 'Other Camera (def)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      plugin.setCaptureFormatRequest(
+        camera,
+        const CameraDesktopFormatRequest(
+          width: 3840,
+          height: 2160,
+          mediaSubType: '420v',
+          frameRate: 30,
+          fixedFrameRate: true,
+        ),
+      );
+      Future<Object?> initArgs(CameraDescription c) async {
+        final id = await plugin.createCamera(c, ResolutionPreset.high);
+        await plugin.initializeCamera(id);
+        await plugin.dispose(id);
+        return log.lastWhere((c) => c.method == 'initialize').arguments;
+      }
+
+      expect((await initArgs(camera) as Map)['captureFormat'], {
+        'width': 3840,
+        'height': 2160,
+        'mediaSubType': '420v',
+        'frameRate': 30.0,
+        'fixedFrameRate': true,
+      });
+      expect(
+        (await initArgs(other) as Map).containsKey('captureFormat'),
+        isFalse,
+      );
+
+      plugin.setCaptureFormatRequest(camera, null);
+      expect(
+        (await initArgs(camera) as Map).containsKey('captureFormat'),
+        isFalse,
+      );
+    });
+
+    test('a camera without a reported capture format has none', () async {
+      const description = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final cameraId = await plugin.createCameraWithSettings(
+        description,
+        const MediaSettings(resolutionPreset: ResolutionPreset.high),
+      );
+      await plugin.initializeCamera(cameraId);
+      expect(plugin.captureFormat(cameraId), isNull);
     });
 
     test('planar fallback frames are delivered as yuv420 with a Y and an '
@@ -520,6 +707,53 @@ void main() {
       expect(cbcrPlane.bytesPerRow, 8);
       expect(cbcrPlane.bytesPerPixel, 2);
       expect((cbcrPlane.width, cbcrPlane.height), (2, 2));
+
+      await subscription.cancel();
+    });
+
+    test('full range and luma-only fallback frames', () async {
+      const description = CameraDescription(
+        name: 'Test Camera (/dev/video0)',
+        lensDirection: CameraLensDirection.external,
+        sensorOrientation: 0,
+      );
+      final cameraId = await plugin.createCameraWithSettings(
+        description,
+        const MediaSettings(resolutionPreset: ResolutionPreset.high),
+      );
+      final frames = <CameraImageData>[];
+      final subscription = plugin
+          .onStreamedFrameAvailable(cameraId)
+          .listen(frames.add);
+      await Future<void>.delayed(Duration.zero);
+
+      final y = Uint8List.fromList(List<int>.generate(12, (i) => i * 20));
+      await _sendNativeCall(
+        channel,
+        MethodCall('imageStreamFrame', <String, Object>{
+          'cameraId': cameraId,
+          'width': 3,
+          'height': 3,
+          'formatCode': 875704422, // '420f'
+          'planes': <Object>[
+            <String, Object>{
+              'bytes': y,
+              'bytesPerRow': 4,
+              'width': 3,
+              'height': 3,
+            },
+          ],
+        }),
+      );
+
+      expect(frames, hasLength(1));
+      final frame = frames.single;
+      expect(frame.format.group, ImageFormatGroup.yuv420);
+      expect(frame.format.raw, 875704422);
+      expect(frame.planes, hasLength(1));
+      expect(frame.planes.single.bytes, y);
+      expect(frame.planes.single.bytesPerRow, 4);
+      expect(frame.planes.single.bytesPerPixel, 1);
 
       await subscription.cancel();
     });

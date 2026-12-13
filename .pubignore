@@ -13,3 +13,6 @@ example/**/Podfile.lock
 
 # Internal working notes, not for the published package.
 NEW_SUPPORT_ROADMAP.md
+
+# Developer tools (camera format listing), not needed by package consumers.
+tool/

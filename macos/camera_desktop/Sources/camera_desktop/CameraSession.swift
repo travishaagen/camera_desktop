@@ -51,9 +51,16 @@ class CameraSession: NSObject {
     /// `imageFormatGroup` (BGRA unless `yuv420` is requested).
     private var pixelFormat: OSType = kCVPixelFormatType_32BGRA
 
+    /// Whether image stream frames of a 4:2:0 `pixelFormat` carry only the
+    /// luma (Y) plane: grayscale, without copying the chroma plane.
+    private var lumaOnly = false
+
     private var pixelFormatName: String {
-        pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "NV12"
+        CaptureFormatChooser.fourCC(pixelFormat)
     }
+
+    /// The app's explicit capture format request, if any (`initialize`).
+    private var formatRequest: CaptureFormatChooser.Request?
 
     private var actualWidth: Int = 0
     private var actualHeight: Int = 0
@@ -66,7 +73,10 @@ class CameraSession: NSObject {
         let deviceId: String
         let resolutionPreset: Int
         let enableAudio: Bool
+        /// Recording's encoder hint (5...60; 30 unless the app asked).
         let targetFps: Int
+        /// The frame rate the app asked for, or nil to keep the camera's.
+        let requestedFps: Int?
         let targetBitrate: Int
         let audioBitrate: Int
     }
@@ -95,16 +105,25 @@ class CameraSession: NSObject {
     // MARK: - Initialization
 
     /// Maps a Dart `ImageFormatGroup` name to the video output's pixel format,
-    /// like `camera_avfoundation`: `yuv420` selects 4:2:0 bi-planar video range
-    /// (NV12); anything else, including `unknown` and unsupported groups,
+    /// like `camera_avfoundation`: `yuv420` selects 4:2:0 bi-planar (NV12),
+    /// video range (`420v`, luma 16-235) unless [fullRange] (`420f`, luma
+    /// 0-255); anything else, including `unknown` and unsupported groups,
     /// selects BGRA.
-    static func pixelFormat(forImageFormatGroup group: String?) -> OSType {
-        group == "yuv420" ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+    static func pixelFormat(forImageFormatGroup group: String?, fullRange: Bool = false) -> OSType {
+        guard group == "yuv420" else { return kCVPixelFormatType_32BGRA }
+        return fullRange
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 
     /// Initializes the AVCaptureSession. Responds asynchronously when the first frame arrives.
-    func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA, result: @escaping FlutterResult) {
+    func initialize(pixelFormat: OSType = kCVPixelFormatType_32BGRA,
+                    lumaOnly: Bool = false,
+                    formatRequest: CaptureFormatChooser.Request? = nil,
+                    result: @escaping FlutterResult) {
         self.pixelFormat = pixelFormat
+        self.formatRequest = formatRequest
+        self.lumaOnly = lumaOnly && pixelFormat != kCVPixelFormatType_32BGRA
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             guard let self = self else { return }
             if !granted {
@@ -139,8 +158,13 @@ class CameraSession: NSObject {
         }
         videoDevice = device
 
-        // Select preset based on what the device actually supports.
-        let desiredPreset = DeviceEnumerator.sessionPreset(for: config.resolutionPreset)
+        // Select preset based on what the device actually supports. An
+        // explicit format request replaces the preset, but the session preset
+        // still matters: `.low` holds a USB camera's 1920x1080 60 fps format
+        // to about 13 fps even once that format is active, while `.high`
+        // limits no format (macOS has no `.inputPriority`).
+        let desiredPreset = formatRequest != nil
+            ? .high : DeviceEnumerator.sessionPreset(for: config.resolutionPreset)
         let fallbackPresets: [AVCaptureSession.Preset] = [.hd1920x1080, .hd1280x720, .high, .medium]
         var chosenPreset: AVCaptureSession.Preset = .medium
         if device.supportsSessionPreset(desiredPreset) && session.canSetSessionPreset(desiredPreset) {
@@ -229,28 +253,18 @@ class CameraSession: NSObject {
 
         // macOS keeps the device's active format (1920x1080 on a MacBook Pro
         // camera) whatever the session preset, and frames arrive at that size.
-        // Select the smallest landscape native format that covers the preset,
-        // and ask the output for the preset's exact size where none matches.
-        var heldForFormat = false
-        if let target = DeviceEnumerator.targetDimensions(for: chosenPreset) {
-            let fitting = device.formats.filter {
-                let dims = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-                return dims.width >= dims.height && dims.width >= target.width && dims.height >= target.height
+        // Select the format for the preset (or the app's explicit request), and
+        // set the requested frame rate (see `configureCaptureFormat`).
+        let heldForFormat: Bool
+        do {
+            heldForFormat = try configureCaptureFormat(device: device, output: vOutput,
+                                                       preset: chosenPreset)
+        } catch {
+            let message = "\(error)"
+            DispatchQueue.main.async {
+                result(FlutterError(code: "format_unavailable", message: message, details: nil))
             }
-            let area: (AVCaptureDevice.Format) -> Int32 = {
-                let dims = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
-                return dims.width * dims.height
-            }
-            if let best = fitting.min(by: { area($0) < area($1) }),
-               (try? device.lockForConfiguration()) != nil {
-                device.activeFormat = best
-                heldForFormat = true
-            }
-            vOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
-                kCVPixelBufferWidthKey as String: Int(target.width),
-                kCVPixelBufferHeightKey as String: Int(target.height),
-            ]
+            return
         }
 
         // Mirror at the capture source so all consumers get mirrored frames.
@@ -564,9 +578,16 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, let pending = self.pendingInitResult else { return }
                 self.pendingInitResult = nil
+                var info = self.videoDevice.map(CameraSession.captureInfo) ?? [:]
+                info["outputWidth"] = width
+                info["outputHeight"] = height
+                info["outputPixelFormat"] = CaptureFormatChooser.fourCC(
+                    CVPixelBufferGetPixelFormatType(pixelBuffer))
+                info["lumaOnly"] = self.lumaOnly
                 pending([
                     "previewWidth": Double(width),
                     "previewHeight": Double(height),
+                    "captureFormat": info,
                 ])
             }
         }
@@ -590,7 +611,7 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
         // Send frame to Dart image stream if active.
         if imageStreaming {
             if imageStreamFFI.hasCallback {
-                imageStreamFFI.writeFrame(pixelBuffer: pixelBuffer, cameraId: cameraId)
+                imageStreamFFI.writeFrame(pixelBuffer: pixelBuffer, cameraId: cameraId, lumaOnly: lumaOnly)
             } else {
                 sendFrameOverMethodChannel(pixelBuffer, width: width, height: height)
             }
@@ -611,7 +632,8 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
         ]
         if CVPixelBufferIsPlanar(pixelBuffer) {
             var planes: [[String: Any]] = []
-            for i in 0..<CVPixelBufferGetPlaneCount(pixelBuffer) {
+            let planeCount = lumaOnly ? 1 : CVPixelBufferGetPlaneCount(pixelBuffer)
+            for i in 0..<planeCount {
                 guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, i) else { return }
                 let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, i)
                 let planeHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, i)
@@ -635,5 +657,142 @@ extension CameraSession: AVCaptureVideoDataOutputSampleBufferDelegate,
         DispatchQueue.main.async { [weak self] in
             self?.methodChannel?.invokeMethod("imageStreamFrame", arguments: arguments)
         }
+    }
+}
+
+// MARK: - Capture format
+
+/// The app requested a capture format the camera doesn't offer.
+struct CaptureFormatUnavailable: Error, CustomStringConvertible {
+    let request: CaptureFormatChooser.Request
+
+    var description: String {
+        "The camera has no \(request.width)x\(request.height)"
+            + (request.mediaSubType.map { " \($0)" } ?? "") + " format"
+    }
+}
+
+extension CameraSession {
+    /// The plain description of a device format the chooser works with.
+    static func candidate(_ format: AVCaptureDevice.Format) -> CaptureFormatChooser.Candidate {
+        let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        return CaptureFormatChooser.Candidate(
+            width: dims.width,
+            height: dims.height,
+            mediaSubType: CaptureFormatChooser.fourCC(
+                CMFormatDescriptionGetMediaSubType(format.formatDescription)),
+            frameRateRanges: format.videoSupportedFrameRateRanges.map {
+                CaptureFormatChooser.FrameRateRange(min: $0.minFrameRate, max: $0.maxFrameRate)
+            })
+    }
+
+    /// A device format as the Dart side reads it (`CameraDesktopDeviceFormat`).
+    static func formatMap(_ format: AVCaptureDevice.Format) -> [String: Any] {
+        let c = candidate(format)
+        return [
+            "width": Int(c.width),
+            "height": Int(c.height),
+            "mediaSubType": c.mediaSubType,
+            "frameRateRanges": c.frameRateRanges.map { ["min": $0.min, "max": $0.max] },
+        ]
+    }
+
+    /// The device's active format and frame rates, for the initialize result
+    /// (`CameraDesktopCaptureFormat`).
+    static func captureInfo(_ device: AVCaptureDevice) -> [String: Any] {
+        func rate(_ duration: CMTime) -> Double? {
+            duration.isValid && duration.value > 0
+                ? Double(duration.timescale) / Double(duration.value) : nil
+        }
+        var info = formatMap(device.activeFormat)
+        info["frameRate"] = rate(device.activeVideoMinFrameDuration)
+        info["minFrameRate"] = rate(device.activeVideoMaxFrameDuration)
+        return info
+    }
+
+    /// Selects the device format and frame rate:
+    ///
+    /// - With the app's explicit `formatRequest`: the format of exactly that
+    ///   size (and media subtype), delivered at its own size. Throws
+    ///   `CaptureFormatUnavailable` when the camera has none.
+    /// - Otherwise, as in 2.0.0: the smallest landscape format covering the
+    ///   session [preset]'s size, scaled to that size.
+    ///
+    /// The frame rate (the request's, else `MediaSettings.fps`) is set when
+    /// one was asked for; see `setFrameRate`. Sets [output]'s pixel format.
+    ///
+    /// Returns whether the device's configuration lock is held: the caller
+    /// releases it after `startRunning`, which would otherwise re-apply the
+    /// session preset's format.
+    fileprivate func configureCaptureFormat(device: AVCaptureDevice,
+                                            output: AVCaptureVideoDataOutput,
+                                            preset: AVCaptureSession.Preset) throws -> Bool {
+        let formats = device.formats
+        let candidates = formats.map(CameraSession.candidate)
+        var settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
+        let index: Int?
+        let frameRate: Double?
+        var fixed = false
+        if let request = formatRequest {
+            guard let i = CaptureFormatChooser.requestedFormat(candidates, request) else {
+                throw CaptureFormatUnavailable(request: request)
+            }
+            index = i
+            frameRate = request.frameRate ?? config.requestedFps.map(Double.init)
+            fixed = request.fixedFrameRate
+        } else {
+            let target = DeviceEnumerator.targetDimensions(for: preset)
+            index = target.flatMap { CaptureFormatChooser.presetFormat(candidates, target: $0) }
+            frameRate = config.requestedFps.map(Double.init)
+            if let t = target {
+                settings[kCVPixelBufferWidthKey as String] = Int(t.width)
+                settings[kCVPixelBufferHeightKey as String] = Int(t.height)
+            }
+        }
+        output.videoSettings = settings
+
+        guard index != nil || frameRate != nil,
+              (try? device.lockForConfiguration()) != nil
+        else { return false }
+        if let i = index {
+            if frameRate != nil, device.activeFormat == formats[i],
+               let other = formats.first(where: { $0 != formats[i] }) {
+                // Setting the active format again does nothing, and some
+                // cameras (an iPhone as Continuity Camera) then keep the frame
+                // rate they last ran at, ignoring the durations set below.
+                // Switching formats makes them take the new rate.
+                device.activeFormat = other
+            }
+            device.activeFormat = formats[i]
+        }
+        if let rate = frameRate {
+            setFrameRate(rate, fixed: fixed, device: device)
+        }
+        return true
+    }
+
+    /// Sets [device]'s frame rate (its configuration lock held) to the
+    /// supported rate nearest [requested] (see `CaptureFormatChooser.frameRate`).
+    ///
+    /// The requested rate is the most the camera runs at: in dim light it may
+    /// slow down within the rate's range, to expose longer. With [fixed], or
+    /// when the range is a single rate, the rate is held.
+    private func setFrameRate(_ requested: Double, fixed: Bool, device: AVCaptureDevice) {
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        guard let (rate, i) = CaptureFormatChooser.frameRate(
+                requested, in: CameraSession.candidate(device.activeFormat).frameRateRanges)
+        else { return }
+        let range = ranges[i]
+        // the range's own durations at its ends (29.97 fps and the like)
+        let duration: CMTime
+        if abs(range.maxFrameRate - rate) < 0.01 {
+            duration = range.minFrameDuration
+        } else if abs(range.minFrameRate - rate) < 0.01 {
+            duration = range.maxFrameDuration
+        } else {
+            duration = CMTime(value: 1000, timescale: CMTimeScale((rate * 1000).rounded()))
+        }
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = fixed ? duration : range.maxFrameDuration
     }
 }
