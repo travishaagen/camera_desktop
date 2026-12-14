@@ -9,18 +9,22 @@ class ImageStreamFFI {
     //   int32_t width (4 bytes, offset 8)
     //   int32_t height (4 bytes, offset 12)
     //   int32_t bytes_per_row (4 bytes, offset 16)
-    //   int32_t format (4 bytes, offset 20) -- 0=BGRA, 1=RGBA, 2=NV12
+    //   int32_t format (4 bytes, offset 20) -- 0=BGRA, 1=RGBA, 2=NV12 video
+    //                                          range, 3=NV12 full range
     //   int32_t ready (4 bytes, offset 24) -- 1=ready for Dart, 0=being written
-    //   int32_t plane1_bytes_per_row (4 bytes, offset 28) -- NV12 only, else 0
+    //   int32_t plane1_bytes_per_row (4 bytes, offset 28) -- NV12 only, else 0;
+    //                                          0 for NV12 when luma only
     //   uint8_t pixels[] (offset 32)
     //
     // BGRA: one plane of bytes_per_row * height bytes.
-    // NV12 (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange): the Y plane
-    // (bytes_per_row * height bytes), immediately followed by the interleaved
-    // CbCr plane (plane1_bytes_per_row * ((height + 1) / 2) bytes).
+    // NV12 (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange or FullRange): the
+    // Y plane (bytes_per_row * height bytes), immediately followed by the
+    // interleaved CbCr plane (plane1_bytes_per_row * ((height + 1) / 2)
+    // bytes), which is left out when luma only (plane1_bytes_per_row 0).
     static let headerSize = 32
     static let formatBGRA: Int32 = 0
     static let formatNV12: Int32 = 2
+    static let formatNV12FullRange: Int32 = 3
 
     private var buffers: (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) = (nil, nil)
     private var bufferSizes: (Int, Int) = (0, 0)
@@ -116,7 +120,9 @@ class ImageStreamFFI {
         b1?.deallocate()
     }
 
-    func writeFrame(pixelBuffer: CVPixelBuffer, cameraId: Int) {
+    /// Copies [pixelBuffer] into the back buffer and makes it the front one.
+    /// For a 4:2:0 frame with [lumaOnly], only the Y plane is copied.
+    func writeFrame(pixelBuffer: CVPixelBuffer, cameraId: Int, lumaOnly: Bool = false) {
         // Bail out immediately if disposed, no lock held during memcpy below.
         lock.lock()
         if _disposed { lock.unlock(); return }
@@ -135,18 +141,21 @@ class ImageStreamFFI {
         let bytesPerRow: Int
         var plane1BytesPerRow = 0
         if CVPixelBufferIsPlanar(pixelBuffer) {
-            guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            let type = CVPixelBufferGetPixelFormatType(pixelBuffer)
+            guard type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    || type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                   CVPixelBufferGetPlaneCount(pixelBuffer) == 2,
                   let y = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
                   let cbcr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)
             else { return }
-            format = ImageStreamFFI.formatNV12
+            format = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                ? ImageStreamFFI.formatNV12FullRange : ImageStreamFFI.formatNV12
             bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-            plane1BytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
-            planes = [
-                (UnsafeRawPointer(y), bytesPerRow * height),
-                (UnsafeRawPointer(cbcr), plane1BytesPerRow * ((height + 1) / 2)),
-            ]
+            planes = [(UnsafeRawPointer(y), bytesPerRow * height)]
+            if !lumaOnly {
+                plane1BytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+                planes.append((UnsafeRawPointer(cbcr), plane1BytesPerRow * ((height + 1) / 2)))
+            }
         } else {
             guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
             format = ImageStreamFFI.formatBGRA

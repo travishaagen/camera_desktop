@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:stream_transform/stream_transform.dart';
 
+import 'capture_format.dart';
 import 'image_stream_ffi.dart';
 
 /// Desktop implementation of [CameraPlatform].
@@ -64,6 +65,84 @@ class CameraDesktopPlugin extends CameraPlatform {
   /// Defaults to `true`. Set to `false` to show the unmirrored camera image.
   @Deprecated('Mirroring is now handled at the native capture level.')
   final bool mirrorPreview;
+
+  /// macOS: deliver `ImageFormatGroup.yuv420` frames in full range
+  /// (`420f`, luma 0-255, like an 8-bit grayscale image) instead of video
+  /// range (`420v`, luma 16-235, as `camera_avfoundation` does). Read when a
+  /// camera is initialized. Other platforms ignore it.
+  ///
+  /// ```dart
+  /// (CameraPlatform.instance as CameraDesktopPlugin).yuv420FullRange = true;
+  /// ```
+  bool yuv420FullRange = false;
+
+  /// macOS: `ImageFormatGroup.yuv420` image stream frames carry only their
+  /// luma (Y) plane, a grayscale image at full resolution; the chroma plane is
+  /// neither copied nor sent, so `planes` has one element. The preview,
+  /// photos and recordings keep their color. Read when a camera is
+  /// initialized. Other platforms ignore it.
+  bool yuv420LumaOnly = false;
+
+  /// The capture formats cameras were initialized with (macOS), by camera id.
+  final Map<int, CameraDesktopCaptureFormat> _captureFormats = {};
+
+  /// Explicit format requests, by camera name.
+  final Map<String, CameraDesktopFormatRequest> _formatRequests = {};
+
+  /// The `yuv420FullRange` and `yuv420LumaOnly` values cameras were
+  /// initialized with, by camera id: fallback frames in full range or with
+  /// only a Y plane are accepted only from a camera that asked for them.
+  final Map<int, ({bool fullRange, bool lumaOnly})> _yuvOptions = {};
+
+  /// Camera names, by camera id.
+  final Map<int, String> _cameraNames = {};
+
+  /// macOS: the format [cameraId] captures in, the frame rate it was set to
+  /// and the size and pixel format of its frames; null before it is
+  /// initialized and on other platforms.
+  CameraDesktopCaptureFormat? captureFormat(int cameraId) =>
+      _captureFormats[cameraId];
+
+  /// macOS: the formats [camera] can capture in, with their frame rates, in
+  /// the camera's own order. Empty on other platforms.
+  Future<List<CameraDesktopDeviceFormat>> availableFormats(
+    CameraDescription camera,
+  ) async {
+    try {
+      final result = await _channel.invokeListMethod<Map<Object?, Object?>>(
+        'availableFormats',
+        {'cameraName': camera.name},
+      );
+      return [...?result?.map(CameraDesktopDeviceFormat.fromMap)];
+    } on MissingPluginException {
+      return const [];
+    } on PlatformException catch (e) {
+      throw CameraException(e.code, e.message);
+    }
+  }
+
+  /// macOS: capture [camera] in an explicit format instead of the one its
+  /// resolution preset selects (null: the preset's again). Applies when the
+  /// camera is next initialized, including by a `CameraController`. Other
+  /// platforms ignore it.
+  ///
+  /// ```dart
+  /// final formats = await plugin.availableFormats(camera);
+  /// plugin.setCaptureFormatRequest(
+  ///   camera,
+  ///   const CameraDesktopFormatRequest(width: 1920, height: 1080, frameRate: 60),
+  /// );
+  /// ```
+  void setCaptureFormatRequest(
+    CameraDescription camera,
+    CameraDesktopFormatRequest? request,
+  ) {
+    if (request == null) {
+      _formatRequests.remove(camera.name);
+    } else {
+      _formatRequests[camera.name] = request;
+    }
+  }
 
   /// Whether the native → Dart method-call handler has been installed.
   bool _nativeCallHandlerSet = false;
@@ -132,7 +211,13 @@ class CameraDesktopPlugin extends CameraPlatform {
           final height = args['height']! as int;
           final planes = args['planes'] as List<Object?>?;
           if (planes != null) {
-            final frame = _planarFrame(args, width, height, planes);
+            final frame = _planarFrame(
+              args,
+              width,
+              height,
+              planes,
+              _yuvOptions[cameraId] ?? (fullRange: false, lumaOnly: false),
+            );
             if (frame != null) controller.add(frame);
             return;
           }
@@ -161,27 +246,35 @@ class CameraDesktopPlugin extends CameraPlatform {
     }
   }
 
-  /// Builds an NV12 MethodChannel fallback frame (`formatCode` + two
-  /// `planes`, sent by macOS for `ImageFormatGroup.yuv420`), or returns null
-  /// for any other planar layout.
+  /// Builds an NV12 MethodChannel fallback frame (`formatCode` + `planes`,
+  /// sent by macOS for `ImageFormatGroup.yuv420`: Y and CbCr, or only Y with
+  /// [yuv420LumaOnly]), or returns null for any other planar layout.
   static CameraImageData? _planarFrame(
     Map<Object?, Object?> args,
     int width,
     int height,
     List<Object?> planes,
+    ({bool fullRange, bool lumaOnly}) options,
   ) {
-    if (args['formatCode'] != nv12VideoRangeFormatCode || planes.length != 2) {
+    final code = args['formatCode'];
+    final expectedCode = options.fullRange
+        ? nv12FullRangeFormatCode
+        : nv12VideoRangeFormatCode;
+    if (code != expectedCode || planes.length != (options.lumaOnly ? 1 : 2)) {
       return null;
     }
     final y = planes[0]! as Map<Object?, Object?>;
-    final cbcr = planes[1]! as Map<Object?, Object?>;
+    final cbcr = planes.length == 2
+        ? planes[1]! as Map<Object?, Object?>
+        : null;
     return nv12CameraImage(
       width: width,
       height: height,
+      fullRange: code == nv12FullRangeFormatCode,
       yBytes: y['bytes']! as Uint8List,
       yBytesPerRow: y['bytesPerRow']! as int,
-      cbcrBytes: cbcr['bytes']! as Uint8List,
-      cbcrBytesPerRow: cbcr['bytesPerRow']! as int,
+      cbcrBytes: cbcr?['bytes'] as Uint8List?,
+      cbcrBytesPerRow: cbcr?['bytesPerRow'] as int? ?? 0,
     );
   }
 
@@ -264,6 +357,7 @@ class CameraDesktopPlugin extends CameraPlatform {
       final cameraId = result!['cameraId'] as int;
       final textureId = result['textureId'] as int;
       _textureIds[cameraId] = textureId;
+      _cameraNames[cameraId] = cameraDescription.name;
       return cameraId;
     } on PlatformException catch (e) {
       throw CameraException(e.code, e.message);
@@ -278,12 +372,27 @@ class CameraDesktopPlugin extends CameraPlatform {
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'initialize',
-        {'cameraId': cameraId, 'imageFormatGroup': imageFormatGroup.name()},
+        {
+          'cameraId': cameraId,
+          'imageFormatGroup': imageFormatGroup.name(),
+          // sent only when enabled (macOS reads them; others ignore them)
+          if (yuv420FullRange) 'yuvFullRange': true,
+          if (yuv420LumaOnly) 'lumaOnly': true,
+          'captureFormat': ?_formatRequests[_cameraNames[cameraId]]?.toMap(),
+        },
+      );
+      final format = CameraDesktopCaptureFormat.fromMap(
+        result!['captureFormat'] as Map<Object?, Object?>?,
+      );
+      if (format != null) _captureFormats[cameraId] = format;
+      _yuvOptions[cameraId] = (
+        fullRange: yuv420FullRange,
+        lumaOnly: yuv420LumaOnly,
       );
       _eventStreamController.add(
         CameraInitializedEvent(
           cameraId,
-          (result!['previewWidth'] as num).toDouble(),
+          (result['previewWidth'] as num).toDouble(),
           (result['previewHeight'] as num).toDouble(),
           ExposureMode.auto,
           false,
@@ -319,6 +428,9 @@ class CameraDesktopPlugin extends CameraPlatform {
     } on PlatformException catch (_) {
     } finally {
       _textureIds.remove(cameraId);
+      _captureFormats.remove(cameraId);
+      _cameraNames.remove(cameraId);
+      _yuvOptions.remove(cameraId);
       final imageController = _imageStreamControllers.remove(cameraId);
       if (imageController != null && !imageController.isClosed) {
         imageController.close();

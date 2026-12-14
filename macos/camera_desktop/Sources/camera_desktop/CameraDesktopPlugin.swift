@@ -67,6 +67,8 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             handleAvailableCameras(result: result)
         case "getPlatformCapabilities":
             handleGetPlatformCapabilities(result: result)
+        case "availableFormats":
+            handleAvailableFormats(call: call, result: result)
         case "create":
             handleCreate(call: call, result: result)
         case "initialize":
@@ -120,6 +122,19 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         }
     }
 
+    /// The formats the named camera can capture in (`CameraDesktopDeviceFormat`).
+    private func handleAvailableFormats(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let name = (call.arguments as? [String: Any])?["cameraName"] as? String,
+              let deviceId = DeviceEnumerator.extractDeviceId(from: name),
+              let device = AVCaptureDevice.captureDevices(mediaType: .video)
+                .first(where: { $0.uniqueID == deviceId })
+        else {
+            result(FlutterError(code: "no_camera", message: "Camera not found", details: nil))
+            return
+        }
+        result(device.formats.map(CameraSession.formatMap))
+    }
+
     private func handleCreate(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [String: Any],
               let cameraName = args["cameraName"] as? String,
@@ -131,17 +146,17 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         }
 
         let enableAudio = args["enableAudio"] as? Bool ?? false
-        var targetFps = 30
+        // The frame rate the app asked for, if any: the most the camera runs
+        // at (see CameraSession.setFrameRate).
+        var requestedFps: Int?
         if let fps = args["fps"] as? Int {
-            targetFps = fps
+            requestedFps = fps
         } else if let fps = args["fps"] as? Double {
-            targetFps = Int(fps)
+            requestedFps = Int(fps)
         }
-        let rawFps = targetFps
-        if targetFps < 5 { targetFps = 5 }
-        if targetFps > 60 { targetFps = 60 }
-        if targetFps != rawFps {
-        }
+        if let fps = requestedFps { requestedFps = min(max(fps, 1), 240) }
+        // Recording's encoder hint, as before.
+        let targetFps = min(max(requestedFps ?? 30, 5), 60)
 
         var targetBitrate = 0
         if let bitrate = args["videoBitrate"] as? Int {
@@ -182,6 +197,7 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
             resolutionPreset: resolutionPreset,
             enableAudio: enableAudio,
             targetFps: targetFps,
+            requestedFps: requestedFps,
             targetBitrate: targetBitrate,
             audioBitrate: targetAudioBitrate
         )
@@ -215,8 +231,14 @@ public class CameraDesktopPlugin: NSObject, FlutterPlugin, NSApplicationDelegate
         guard let session = findSession(call: call, result: result) else { return }
         let args = call.arguments as? [String: Any]
         let pixelFormat = CameraSession.pixelFormat(
-            forImageFormatGroup: args?["imageFormatGroup"] as? String)
-        session.initialize(pixelFormat: pixelFormat, result: result)
+            forImageFormatGroup: args?["imageFormatGroup"] as? String,
+            fullRange: args?["yuvFullRange"] as? Bool ?? false)
+        let request = (args?["captureFormat"] as? [String: Any])
+            .flatMap(CaptureFormatChooser.Request.init(map:))
+        session.initialize(pixelFormat: pixelFormat,
+                           lumaOnly: args?["lumaOnly"] as? Bool ?? false,
+                           formatRequest: request,
+                           result: result)
     }
 
     private func handleTakePicture(call: FlutterMethodCall, result: @escaping FlutterResult) {

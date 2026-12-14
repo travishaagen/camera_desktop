@@ -387,17 +387,45 @@ class ImageStreamFFINV12Tests: XCTestCase {
   }
 
   func testOtherPlanarFormatsAreNotWritten() throws {
-    // Full range NV12 and three-plane 4:2:0 are not what yuv420 selects, so
-    // they must not be written with the NV12 label.
-    for format in [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                   kCVPixelFormatType_420YpCbCr8Planar] {
-      let pb = try XCTUnwrap(TestPixelBuffers.make(width: 16, height: 16, format: format))
-      let ffi = ImageStreamFFI()
-      ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
-      XCTAssertNil(ffi.getBufferPointer(), "format \(format)")
-      XCTAssertEqual(ffi.allocatedByteCount, 0, "format \(format)")
-    }
+    // Three-plane 4:2:0 is not what yuv420 selects, so it must not be written
+    // with the NV12 label.
+    let pb = try XCTUnwrap(TestPixelBuffers.make(
+      width: 16, height: 16, format: kCVPixelFormatType_420YpCbCr8Planar))
+    let ffi = ImageStreamFFI()
+    ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
+    XCTAssertNil(ffi.getBufferPointer())
+    XCTAssertEqual(ffi.allocatedByteCount, 0)
   }
+
+  func testWriteFrameFullRangeNV12IsLabelledFullRange() throws {
+    // yuv420FullRange captures full range NV12 ('420f'): format code 3.
+    let pb = try XCTUnwrap(TestPixelBuffers.make(
+      width: 16, height: 16, format: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange))
+    TestPixelBuffers.fillPattern(pb)
+    let ffi = ImageStreamFFI()
+    ffi.writeFrame(pixelBuffer: pb, cameraId: 1)
+    let p = try XCTUnwrap(ffi.getBufferPointer())
+    XCTAssertEqual(header(p).format, ImageStreamFFI.formatNV12FullRange)
+    XCTAssertEqual(ImageStreamFFI.formatNV12FullRange, 3)
+    XCTAssertEqual(header(p).plane1BytesPerRow,
+                   Int32(CVPixelBufferGetBytesPerRowOfPlane(pb, 1)))
+  }
+
+  func testWriteFrameLumaOnlyCopiesOnlyTheYPlane() throws {
+    // yuv420LumaOnly: only Y is copied; a CbCr stride of 0 marks it.
+    let pb = try XCTUnwrap(TestPixelBuffers.make(
+      width: 16, height: 16, format: TestPixelBuffers.nv12))
+    TestPixelBuffers.fillPattern(pb)
+    let y = TestPixelBuffers.bytes(pb, 0)
+    let ffi = ImageStreamFFI()
+    ffi.writeFrame(pixelBuffer: pb, cameraId: 1, lumaOnly: true)
+    let p = try XCTUnwrap(ffi.getBufferPointer())
+    XCTAssertEqual(header(p).format, ImageStreamFFI.formatNV12)
+    XCTAssertEqual(header(p).plane1BytesPerRow, 0)
+    XCTAssertEqual(payload(p, offset: 0, count: y.count), y)
+    XCTAssertEqual(ffi.allocatedByteCount, ImageStreamFFI.headerSize + y.count)
+  }
+
 }
 
 /// takePicture with yuv420 capture: CameraSession keeps the latest NV12 frame

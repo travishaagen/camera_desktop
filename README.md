@@ -76,6 +76,70 @@ final controller = CameraController(
 These settings are applied during `initialize()`. To change them you must
 `dispose()` the controller and create a new one, see [Limitations](#limitations).
 
+### Resolution and frame rate on macOS
+
+The resolution preset selects the smallest landscape format of the camera
+that covers the preset's size, and frames are scaled to that size:
+
+| Preset | Size |
+|---|---|
+| `low` | 320x240 |
+| `medium` | 640x480 |
+| `high`, `veryHigh` | 1280x720 |
+| `ultraHigh`, `max` | 1920x1080 |
+
+On macOS, `fps` also sets the most frames per second the camera delivers
+(besides the recording encoder's rate). A rate the format
+doesn't support falls back to the highest supported rate below it. Within a
+range such as 15-30 fps the camera may slow down in dim light; USB cameras
+usually offer single rates (60, 30, 25, ...), which are held fixed.
+
+`captureFormat` reports the rate the camera is set to; it can deliver fewer
+frames:
+- With auto exposure, many USB cameras lengthen exposures in dim light
+  whatever rate is set (one tested 60 fps camera delivered 10 fps in room
+  light). More light, or a wider lens aperture, restores the rate.
+- AVFoundation's `low` session preset limits the rate (to about 13 fps for a
+  60 fps format in testing). An explicit format request (below) doesn't use
+  it.
+
+#### Choosing a capture format
+
+To capture in a specific format instead, for instance 4K or a USB camera's
+60 fps mode, list the camera's formats and request one before the camera is
+initialized (this also works with `CameraController`):
+
+```dart
+final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+for (final format in await plugin.availableFormats(camera)) {
+  print(format); // 420v 1920x1080 fps 60, 30, 25, 23, 20, 15, 10
+}
+plugin.setCaptureFormatRequest(
+  camera,
+  const CameraDesktopFormatRequest(width: 1920, height: 1080, frameRate: 60),
+);
+final controller = CameraController(camera, ResolutionPreset.high);
+await controller.initialize();
+print(plugin.captureFormat(controller.cameraId));
+// captures 420v 1920x1080 at 60 fps, delivers BGRA 1920x1080
+```
+
+- The camera captures in a format of exactly that size, and of that
+  `mediaSubType` when one is given: `420v`, `yuvs` (uncompressed "YUY2"),
+  `dmb1` (MJPEG), and so on. AVFoundation decodes any of them into the
+  delivered pixel format. Without a `mediaSubType`, the first matching format
+  that supports `frameRate` is used, else the first.
+- Frames are delivered at the format's own size, whatever the preset.
+- `frameRate` (else `fps`) sets the rate as above; `fixedFrameRate: true`
+  keeps the camera from slowing down in dim light.
+- When the camera has no such format, `initialize()` fails with
+  `format_unavailable`.
+
+`captureFormat(cameraId)` reports the format, frame rate, and delivered size
+and pixel format of every initialized camera, whether chosen by preset or by
+request. To list the formats of every connected camera without running an
+app, use `swift tool/list_camera_formats.swift`.
+
 ## Platform-Specific Setup
 
 ### Linux
@@ -223,6 +287,21 @@ final controller = CameraController(
 Frames are a third of the size of BGRA (1.5 instead of 4 bytes per pixel),
 and the camera produces 4:2:0 natively, so no conversion happens on capture.
 The preview, `takePicture` and video recording work the same in either format.
+
+Two macOS options, set on the plugin before the camera is initialized, suit
+computer vision that only needs a grayscale image:
+
+```dart
+final plugin = CameraPlatform.instance as CameraDesktopPlugin;
+plugin.yuv420FullRange = true; // '420f': luma 0-255, raw 875704422
+plugin.yuv420LumaOnly = true;  // stream frames carry only planes[0]
+```
+
+- `yuv420FullRange` captures full range (`420f`, luma 0 to 255, like an 8-bit
+  grayscale image) instead of video range (luma 16 to 235).
+- `yuv420LumaOnly` leaves the chroma plane out of image stream frames: a
+  third less copying, and `planes` has a single, grayscale plane. The
+  preview, photos and recordings keep their color.
 
 Linux and Windows ignore the requested `imageFormatGroup` and stream BGRA, so
 check `image.format.group` when supporting several platforms. Other groups
